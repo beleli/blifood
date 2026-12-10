@@ -1,86 +1,111 @@
 package br.com.blifood.core.log
 
+import com.fasterxml.jackson.databind.ObjectMapper
 import com.fasterxml.jackson.module.kotlin.jacksonObjectMapper
-import com.fasterxml.jackson.module.kotlin.registerKotlinModule
-import java.time.OffsetDateTime
-import kotlin.reflect.KProperty1
+import java.time.temporal.TemporalAccessor
+import kotlin.reflect.KVisibility
 import kotlin.reflect.full.declaredMemberProperties
 import kotlin.reflect.full.findAnnotation
+import kotlin.reflect.jvm.isAccessible
 
 interface Loggable {
     companion object {
-        const val MASK_MAX_LENGTH = 5
+        private const val MASK_MAX_LENGTH = 5
+        private const val MASK_CHAR = "*"
+        private const val CPF_PREFIX_LENGTH = 3
+        private const val CPF_SUFFIX_LENGTH = 2
+        private const val ADDRESS_VISIBLE_CHARS = 5
+        private const val NAME_VISIBLE_CHARS = 2
+
+        private val objectMapper: ObjectMapper = jacksonObjectMapper()
     }
 
     fun toLog(): String {
-        val propertiesMap = this.getProperties { it?.let { if (it is Loggable) it.toLog() else it.toString() } }
-        val propertiesString = propertiesMap.map { (prop, value) -> "${prop.name}=$value" }.joinToString(",")
+        val propertiesString = extractProperties { formatValue(it, json = false) }
+            .entries
+            .joinToString(",") { (name, value) -> "$name=$value" }
         return "${this::class.simpleName}($propertiesString)"
     }
 
     fun toJsonLog(): String {
-        val propertiesMap = this.getProperties { it?.let { if (it is Loggable) it.toJsonLog() else it.toString() } }
-        val propertiesJsonMap = propertiesMap.map { (prop, value) -> prop.name to value }.toMap()
-        return jacksonObjectMapper().registerKotlinModule().writeValueAsString(propertiesJsonMap)
-            .replace("\"{", "{")
-            .replace("}\"", "}")
-            .replace("\\\"", "\"")
+        val properties = extractProperties { formatValue(it, json = true) }
+        return objectMapper.writeValueAsString(properties)
     }
 
-    private fun getProperties(logFunction: (Any?) -> String?): Map<KProperty1<out Loggable, *>, Any?> {
-        val propertiesMap = this::class.declaredMemberProperties
-            .associateWith { prop ->
+    private fun extractProperties(valueFormatter: (Any?) -> Any?): Map<String, Any?> {
+        return this::class.declaredMemberProperties
+            .filter { it.visibility == KVisibility.PUBLIC }
+            .associate { prop ->
+                prop.getter.isAccessible = true
                 val value = prop.getter.call(this)
-                when {
-                    value is Iterable<*> -> value.map { logFunction(it) }
-                    prop.annotations.any { it is MaskProperty } -> {
-                        value.toString().applyMask(prop.findAnnotation<MaskProperty>()!!.format)
-                    }
-                    value is OffsetDateTime -> value.toString()
-                    value is Loggable -> logFunction(value) // Apenas chama logFunction para objetos Loggable
-                    else -> value
+                val maskAnnotation = prop.findAnnotation<MaskProperty>()
+                val formattedValue = if (maskAnnotation != null) {
+                    value?.toString()?.applyMask(maskAnnotation.format)
+                } else {
+                    valueFormatter(value)
                 }
+                prop.name to formattedValue
             }
-        return propertiesMap
     }
 
-    private fun String?.applyMask(format: LogMaskFormat): String? {
-        if (this == null) return null
-        return when (format) {
-            LogMaskFormat.DEFAULT -> maskAll()
-            LogMaskFormat.CPF -> maskCPF()
-            LogMaskFormat.ADDRESS -> maskAfter(5)
-            LogMaskFormat.EMAIL -> maskEmail()
-            LogMaskFormat.NAME -> maskName()
+    private fun formatValue(
+        value: Any?,
+        json: Boolean
+    ): Any? = when (value) {
+        null -> null
+        is Loggable -> if (json) {
+            value.extractProperties { formatValue(it, json = true) }
+        } else {
+            value.toLog()
         }
+        is Iterable<*> -> value.map { formatValue(it, json) }
+        is Map<*, *> -> value.mapValues { (_, item) -> formatValue(item, json) }
+        is TemporalAccessor -> value.toString()
+        else -> value
+    }
+
+    private fun String.applyMask(format: LogMaskFormat): String = when (format) {
+        LogMaskFormat.DEFAULT -> maskAll()
+        LogMaskFormat.CPF -> maskCPF()
+        LogMaskFormat.ADDRESS -> maskAfter(ADDRESS_VISIBLE_CHARS)
+        LogMaskFormat.EMAIL -> maskEmail()
+        LogMaskFormat.NAME -> maskName()
     }
 
     private fun String.maskAll(): String {
-        return if (this.length < MASK_MAX_LENGTH) "*".repeat(this.length) else "*".repeat(MASK_MAX_LENGTH)
+        return MASK_CHAR.repeat(minOf(length, MASK_MAX_LENGTH))
     }
 
     private fun String.maskCPF(): String {
-        return this.take(3) + MASK_MAX_LENGTH + this.takeLast(2)
+        if (length <= CPF_PREFIX_LENGTH + CPF_SUFFIX_LENGTH) return maskAll()
+        return take(CPF_PREFIX_LENGTH) + MASK_CHAR.repeat(MASK_MAX_LENGTH) + takeLast(CPF_SUFFIX_LENGTH)
     }
 
     private fun String.maskEmail(): String {
-        return this.replace("(?<=.)[^@](?=[^@]*?@)|(?:(?<=@.)|(?!^)\\G(?=[^@]*$)).(?=.*\\.)".toRegex()) { "*" }
+        val parts = split("@", limit = 2)
+        if (parts.size != 2) return maskAll()
+
+        val local = parts[0].maskPreservingEnds()
+        val domainParts = parts[1].split(".", limit = 2)
+        val domainName = domainParts.firstOrNull()?.maskPreservingEnds().orEmpty()
+        val suffix = domainParts.getOrNull(1)?.let { ".$it" }.orEmpty()
+        return "$local@$domainName$suffix"
     }
 
-    private fun String.maskAfter(lastDigit: Int): String {
-        return if (this.length > lastDigit) {
-            if (this.length > lastDigit + MASK_MAX_LENGTH) {
-                this.replaceRange(lastDigit, length, "*".repeat(MASK_MAX_LENGTH))
-            } else {
-                this.replaceRange(lastDigit, length, "*".repeat(length - lastDigit))
-            }
-        } else {
-            this
-        }
+    private fun String.maskPreservingEnds(): String {
+        if (length <= 2) return this
+        val maskedLength = minOf(length - 2, MASK_MAX_LENGTH)
+        return first() + MASK_CHAR.repeat(maskedLength) + last()
+    }
+
+    private fun String.maskAfter(visibleChars: Int): String {
+        if (length <= visibleChars) return this
+        val maskLength = minOf(length - visibleChars, MASK_MAX_LENGTH)
+        return take(visibleChars) + MASK_CHAR.repeat(maskLength)
     }
 
     private fun String.maskName(): String {
-        return this.split(" ").map { it.maskAfter(2) }.reduce { acc, s -> "$acc $s" }
+        return split(" ").joinToString(" ") { it.maskAfter(NAME_VISIBLE_CHARS) }
     }
 
     @Target(AnnotationTarget.PROPERTY, AnnotationTarget.FIELD)
